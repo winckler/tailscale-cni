@@ -1,0 +1,83 @@
+# tailscale-cni
+
+Experimental host-level split-netns CNI 1.0.0 plugin + daemon that puts unmodified Linux containers and Kubernetes pods directly onto a Tailscale network.
+
+## How it works
+
+`tailscale-cni` is a single dual-mode Linux binary:
+
+- **Daemon mode** (`tailscale-cni -socket /run/tailscale-cni/cni.sock`): runs in the host network namespace, owning one ephemeral `tsnet.Server` per container. Outer WireGuard/control sockets stay in the host network namespace; each container gets only a `tun` (`eth0`) moved into its network namespace with Tailscale IPv4/IPv6 addresses and `100.64.0.0/10` + `fd7a:115c:a1e0::/48` routes. Containers have no host underlay route, no Tailscale credentials, and no default internet route.
+- **CNI shim mode** (invoked automatically when `CNI_COMMAND` is set by containerd / K3s / Podman): forwards `ADD`/`DEL`/`CHECK` to the host daemon over the `0600` Unix socket.
+
+## Build & test
+
+```bash
+go build -o tailscale-cni .
+go test -race -v ./...
+
+# End-to-end split-netns WireGuard + MagicDNS test (in-process testcontrol + DERP, requires root):
+go test -race -c -o tailscale-cni.test .
+sudo ./tailscale-cni.test -test.v
+```
+
+## Quickstart with K3s
+
+1. Install the binary and CNI conflist (K3s with `--flannel-backend=none` also expects the standard `loopback` CNI binary in `/opt/cni/bin`):
+
+```bash
+sudo install -m 0755 tailscale-cni /opt/cni/bin/tailscale-cni
+sudo ln -sf /var/lib/rancher/k3s/data/cni/loopback /opt/cni/bin/loopback
+
+sudo tee /etc/cni/net.d/10-tailscale.conflist <<'EOF'
+{
+  "cniVersion": "1.0.0",
+  "name": "tailscale",
+  "plugins": [
+    {
+      "type": "tailscale-cni",
+      "socketPath": "/run/tailscale-cni/cni.sock"
+    }
+  ]
+}
+EOF
+```
+
+2. Run the daemon with a reusable, ephemeral, pre-authorized auth key (`TS_AUTHKEY`) or an OAuth client secret (`TS_CLIENT_SECRET` + `-tags=tag:pod`):
+
+```bash
+sudo TS_AUTHKEY="tskey-auth-..." /opt/cni/bin/tailscale-cni
+```
+
+3. Start K3s without Flannel, `kube-proxy`, or CoreDNS, pointing pod DNS directly at MagicDNS (`100.100.100.100`) and your tailnet's MagicDNS suffix:
+
+```bash
+sudo k3s server \
+  --flannel-backend=none \
+  --disable-kube-proxy \
+  --disable-network-policy \
+  --disable=coredns,traefik,servicelb,metrics-server,local-storage \
+  --cluster-dns=100.100.100.100 \
+  --cluster-domain=<your-tailnet>.ts.net
+```
+
+## Design, differences & limitations
+
+This experiment explores the **pod = tailnet node** model where Tailscale *replaces* `eth0` (rather than node-level pod-CIDR subnet routing like K3s's Tailscale backend, or adding a secondary `ts0` interface via sidecar/Multus).
+
+### How it differs from earlier prototypes
+
+- **Public `tsnet.Server.Tun` + real kernel `eth0`:** Uses `tailscale.com`'s exported `tsnet.Server.Tun` and `wireguard-go`'s `TUNGETDEVNETNS` (`followAfterDelLink`) instead of internal `ipnlocal.LocalBackend` or gVisor-only networking. Containers get normal kernel TCP/UDP/ICMP on `eth0` with no `veth` or bridge.
+- **Hard underlay isolation:** The container netns has only `lo` + `eth0` with Tailscale CIDR routes — no host underlay route, no cloud metadata IP access, and no Tailscale keys inside the container.
+- **Tailnet-native cluster networking:** Designed to run without `kube-proxy` or CoreDNS (`--cluster-dns=100.100.100.100 --cluster-domain=<tailnet>`), avoiding ClusterIP/conntrack/split-DNS conflicts at the cost of not supporting standard `ClusterIP` Services.
+
+### Structural limitations
+
+- **Per-pod overhead:** Each pod runs its own `tsnet.Server` (~15–20 MB RSS, control-plane connection, and a tailnet device slot). Suited to low/moderate density and isolated sandboxes, not high-density Kubernetes clusters (for standard cluster networking, a node-level subnet-router CNI scales with nodes instead of pods).
+- **Daemon restart:** Because the userspace daemon owns the TUN file descriptors and `tsnet` instances, restarting it drops active pod connections until pods are recreated or recovered.
+- **Non-standard Kubernetes semantics:** No `ClusterIP`, `kube-proxy`, or Kubernetes `NetworkPolicy`; access control and service discovery move to Tailscale ACLs/grants, MagicDNS, and Tailscale Services.
+
+### Current v0 gaps
+
+- Ephemeral in-memory `tsnet` state (`mem.Store`) only; no restart recovery or orphan GC.
+- Static daemon-level tags (`-tags` / `TS_TAGS`) rather than per-pod tags derived from Kubernetes Pod metadata/ServiceAccounts.
+- No optional exit-node default route (`0.0.0.0/0`) for pod public internet egress.
