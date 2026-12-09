@@ -187,6 +187,7 @@ func runDaemon(args []string) error {
 	sock := fs.String("socket", defaultSocketPath, "Unix socket path for CNI RPC")
 	controlURL := fs.String("control-url", "", "optional Tailscale control server URL")
 	tagsFlag := fs.String("tags", os.Getenv("TS_TAGS"), "comma-separated Tailscale tags for pod nodes (e.g. tag:pod)")
+	exitNode := fs.String("exit-node", os.Getenv("TS_EXIT_NODE"), "optional Tailscale exit node (IP, MagicDNS base name, or auto:any) for pod internet egress")
 	verbose := fs.Bool("verbose", false, "enable verbose tsnet logging")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -204,6 +205,7 @@ func runDaemon(args []string) error {
 		AuthKey:      os.Getenv("TS_AUTHKEY"),
 		ClientSecret: os.Getenv("TS_CLIENT_SECRET"),
 		Tags:         tags,
+		ExitNode:     strings.TrimSpace(*exitNode),
 		Verbose:      *verbose,
 	})
 	if err != nil {

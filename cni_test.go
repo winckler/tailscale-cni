@@ -14,9 +14,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,8 +26,12 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/store/mem"
 	tsnetns "tailscale.com/net/netns"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/logger"
@@ -63,6 +69,27 @@ func TestShimVersion(t *testing.T) {
 	}
 	if got.CNIVersion != cniVersion || len(got.SupportedVersions) == 0 {
 		t.Fatalf("unexpected VERSION output: %+v", got)
+	}
+}
+
+func TestBuildCNIResultRoutes(t *testing.T) {
+	req := cniRequest{IfName: "eth0", NetNS: "/run/netns/p1", CNIVersion: cniVersion}
+	ips := []netip.Addr{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")}
+
+	noExit := buildCNIResult(req, ips, "example.ts.net.", false)
+	if len(noExit.Routes) != 2 {
+		t.Fatalf("without exit node: got routes %+v, want 2 Tailscale CIDRs", noExit.Routes)
+	}
+
+	withExit := buildCNIResult(req, ips, "example.ts.net.", true)
+	var dsts []string
+	for _, r := range withExit.Routes {
+		dsts = append(dsts, r.Dst)
+	}
+	for _, want := range []string{tailscaleCIDRv4, defaultCIDRv4, tailscaleCIDRv6, defaultCIDRv6} {
+		if !slices.Contains(dsts, want) {
+			t.Errorf("with exit node: missing route %q in %v", want, dsts)
+		}
 	}
 }
 
@@ -345,4 +372,180 @@ func createTestNetNS(t *testing.T, name string) string {
 		_ = unix.Unmount(path, unix.MNT_DETACH)
 	})
 	return path
+}
+
+// TestExitNodeEgress verifies that setting ExitNode installs IPv4/IPv6 default
+// routes in the pod netns and routes non-Tailscale traffic through the selected
+// Tailscale exit node over WireGuard without exposing host loopback/underlay.
+func TestExitNodeEgress(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root (CAP_NET_ADMIN) to create Linux netns and TUN devices")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	tsnetns.SetEnabled(false)
+	t.Cleanup(func() { tsnetns.SetEnabled(true) })
+
+	const wantBody = "hello from internet via exit node"
+
+	derpMap := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
+	control := &testcontrol.Server{
+		DERPMap:        derpMap,
+		DNSConfig:      &tailcfg.DNSConfig{Proxied: true},
+		MagicDNSDomain: "cni.ts.net",
+		Logf:           logger.Discard,
+	}
+	control.HTTPTestServer = httptest.NewUnstartedServer(control)
+	control.HTTPTestServer.Start()
+	t.Cleanup(control.HTTPTestServer.Close)
+
+	// Start an in-process exit node backed by a real TUN in its own netns,
+	// serving RFC 5737 / RFC 3849 public IPs on lo inside that netns so the
+	// test exercises the full Linux kernel -> WireGuard -> exit-node -> reply
+	// path without needing real internet access.
+	nsExit := createTestNetNS(t, "exit-gw")
+	exitTun, err := createPodTUN(nsExit, "eth0", podMTU)
+	if err != nil {
+		t.Fatalf("createPodTUN(exit-gw): %v", err)
+	}
+	exitSrv := &tsnet.Server{
+		Dir:        t.TempDir(),
+		Store:      new(mem.Store),
+		Hostname:   "exit-gw",
+		Ephemeral:  true,
+		ControlURL: control.HTTPTestServer.URL,
+		Tun:        exitTun,
+		Logf:       logger.Discard,
+	}
+	t.Cleanup(func() { _ = exitSrv.Close() })
+
+	exitSt, err := exitSrv.Up(ctx)
+	if err != nil {
+		t.Fatalf("exit-gw Up: %v", err)
+	}
+	if err := configurePodNet(nsExit, "eth0", exitSt.TailscaleIPs, false); err != nil {
+		t.Fatalf("configurePodNet(exit-gw): %v", err)
+	}
+	exitLC, err := exitSrv.LocalClient()
+	if err != nil {
+		t.Fatalf("exit-gw LocalClient: %v", err)
+	}
+	mp := &ipn.MaskedPrefs{AdvertiseRoutesSet: true}
+	mp.Prefs.SetAdvertiseExitNode(true)
+	if _, err := exitLC.EditPrefs(ctx, mp); err != nil {
+		t.Fatalf("exit-gw advertise exit node: %v", err)
+	}
+	control.SetSubnetRoutes(exitSt.Self.PublicKey, []netip.Prefix{tsaddr.AllIPv4(), tsaddr.AllIPv6()})
+
+	mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, wantBody)
+	})
+	if err := withNetNSPath(nsExit, func() error {
+		lo, err := netlink.LinkByName("lo")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(lo); err != nil {
+			return err
+		}
+		for _, cidr := range []string{"198.51.100.1/32", "2001:db8::1/128"} {
+			addr, err := netlink.ParseAddr(cidr)
+			if err != nil {
+				return err
+			}
+			if err := netlink.AddrAdd(lo, addr); err != nil {
+				return err
+			}
+		}
+		for _, listenAddr := range []string{"198.51.100.1:8080", "[2001:db8::1]:8080"} {
+			ln, err := net.Listen("tcp", listenAddr)
+			if err != nil {
+				return err
+			}
+			srv := &http.Server{Handler: mockHandler}
+			go srv.Serve(ln)
+			t.Cleanup(func() { _ = srv.Close() })
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("setup mock internet in nsExit: %v", err)
+	}
+
+	mgr, err := newManager(managerConfig{
+		ControlURL: control.HTTPTestServer.URL,
+		ExitNode:   "exit-gw",
+	})
+	if err != nil {
+		t.Fatalf("newManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	sockPath := filepath.Join(t.TempDir(), "cni.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	daemonSrv := &http.Server{Handler: mgr.Handler()}
+	go daemonSrv.Serve(ln)
+	t.Cleanup(func() { _ = daemonSrv.Close() })
+
+	nsPod := createTestNetNS(t, "egress-pod")
+	res := mustCNIAdd(t, ctx, sockPath, "cid-egress-1", nsPod, "eth0", "K8S_POD_NAME=egress-pod")
+	t.Logf("egress-pod CNI result: %+v", res)
+
+	var routeDsts []string
+	for _, r := range res.Routes {
+		routeDsts = append(routeDsts, r.Dst)
+	}
+	if !slices.Contains(routeDsts, defaultCIDRv4) || !slices.Contains(routeDsts, defaultCIDRv6) {
+		t.Fatalf("expected IPv4 and IPv6 default routes in %v", routeDsts)
+	}
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var conn net.Conn
+				err := withNetNSPath(nsPod, func() error {
+					var derr error
+					conn, derr = (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+					return derr
+				})
+				return conn, err
+			},
+		},
+		Timeout: 3 * time.Second,
+	}
+
+	for _, url := range []string{"http://198.51.100.1:8080/", "http://[2001:db8::1]:8080/"} {
+		var gotBody string
+		var lastErr error
+		for range 10 {
+			resp, err := httpClient.Get(url)
+			if err != nil {
+				lastErr = err
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			gotBody = string(b)
+			lastErr = nil
+			break
+		}
+		if lastErr != nil {
+			t.Fatalf("GET %s via exit node failed: %v", url, lastErr)
+		}
+		if gotBody != wantBody {
+			t.Fatalf("GET %s got %q, want %q", url, gotBody, wantBody)
+		}
+		t.Logf("GET %s -> %q", url, gotBody)
+	}
+
+	// Host loopback (testcontrol) must remain unreachable from inside the pod netns.
+	if resp, err := httpClient.Get(control.HTTPTestServer.URL); err == nil {
+		resp.Body.Close()
+		t.Fatalf("expected host testcontrol %s to be unreachable from pod netns", control.HTTPTestServer.URL)
+	}
 }

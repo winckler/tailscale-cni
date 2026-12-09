@@ -25,6 +25,8 @@ import (
 	"github.com/tailscale/wireguard-go/tun"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/tsnet"
 )
@@ -34,6 +36,8 @@ const (
 	magicDNSIP      = "100.100.100.100"
 	tailscaleCIDRv4 = "100.64.0.0/10"
 	tailscaleCIDRv6 = "fd7a:115c:a1e0::/48"
+	defaultCIDRv4   = "0.0.0.0/0"
+	defaultCIDRv6   = "::/0"
 )
 
 type managerConfig struct {
@@ -41,6 +45,7 @@ type managerConfig struct {
 	AuthKey      string
 	ClientSecret string
 	Tags         []string
+	ExitNode     string
 	Verbose      bool
 }
 
@@ -199,7 +204,15 @@ func (m *Manager) Add(ctx context.Context, req cniRequest) (*cniResult, error) {
 		return nil, fmt.Errorf("tsnet up (%s): no Tailscale IPs assigned", hostname)
 	}
 
-	if err := configurePodNet(req.NetNS, req.IfName, status.TailscaleIPs); err != nil {
+	useExitNode := m.cfg.ExitNode != ""
+	if useExitNode {
+		if err := configureExitNode(ctx, srv, status, m.cfg.ExitNode); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("configure exit node (%s): %w", m.cfg.ExitNode, err)
+		}
+	}
+
+	if err := configurePodNet(req.NetNS, req.IfName, status.TailscaleIPs, useExitNode); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("configure pod net: %w", err)
 	}
@@ -216,7 +229,33 @@ func (m *Manager) Add(ctx context.Context, req cniRequest) (*cniResult, error) {
 	}
 	m.mu.Unlock()
 
-	return buildCNIResult(req, status.TailscaleIPs, status.MagicDNSSuffix), nil
+	return buildCNIResult(req, status.TailscaleIPs, status.MagicDNSSuffix, useExitNode), nil
+}
+
+func configureExitNode(ctx context.Context, srv *tsnet.Server, st *ipnstate.Status, exitNode string) error {
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	mp := &ipn.MaskedPrefs{
+		Prefs: ipn.Prefs{
+			// Never bypass the exit node to reach the host's LAN/underlay.
+			ExitNodeAllowLANAccess: false,
+		},
+		ExitNodeAllowLANAccessSet: true,
+	}
+	if expr, ok := ipn.ParseAutoExitNodeString(exitNode); ok {
+		mp.AutoExitNode = expr
+		mp.AutoExitNodeSet = true
+	} else {
+		if err := mp.Prefs.SetExitNodeIP(exitNode, st); err != nil {
+			return err
+		}
+		mp.ExitNodeIPSet = true
+		mp.ExitNodeIDSet = true
+	}
+	_, err = lc.EditPrefs(ctx, mp)
+	return err
 }
 
 func (m *Manager) Del(_ context.Context, req cniRequest) error {
@@ -257,7 +296,7 @@ func (m *Manager) Check(_ context.Context, req cniRequest) error {
 	})
 }
 
-func buildCNIResult(req cniRequest, ips []netip.Addr, magicDNSSuffix string) *cniResult {
+func buildCNIResult(req cniRequest, ips []netip.Addr, magicDNSSuffix string, defaultRoute bool) *cniResult {
 	ver := req.CNIVersion
 	if ver == "" {
 		ver = cniVersion
@@ -287,9 +326,15 @@ func buildCNIResult(req cniRequest, ips []netip.Addr, magicDNSSuffix string) *cn
 	}
 	if hasV4 {
 		res.Routes = append(res.Routes, cniRoute{Dst: tailscaleCIDRv4})
+		if defaultRoute {
+			res.Routes = append(res.Routes, cniRoute{Dst: defaultCIDRv4})
+		}
 	}
 	if hasV6 {
 		res.Routes = append(res.Routes, cniRoute{Dst: tailscaleCIDRv6})
+		if defaultRoute {
+			res.Routes = append(res.Routes, cniRoute{Dst: defaultCIDRv6})
+		}
 	}
 	return res
 }
@@ -366,7 +411,7 @@ func createPodTUN(netnsPath, ifName string, mtu int) (tun.Device, error) {
 	return dev, nil
 }
 
-func configurePodNet(netnsPath, ifName string, ips []netip.Addr) error {
+func configurePodNet(netnsPath, ifName string, ips []netip.Addr, defaultRoute bool) error {
 	return withNetNSPath(netnsPath, func() error {
 		link, err := netlink.LinkByName(ifName)
 		if err != nil {
@@ -393,10 +438,20 @@ func configurePodNet(netnsPath, ifName string, ips []netip.Addr) error {
 			if err := addLinkRoute(link, tailscaleCIDRv4); err != nil {
 				return err
 			}
+			if defaultRoute {
+				if err := addLinkRoute(link, defaultCIDRv4); err != nil {
+					return err
+				}
+			}
 		}
 		if hasV6 {
 			if err := addLinkRoute(link, tailscaleCIDRv6); err != nil {
 				return err
+			}
+			if defaultRoute {
+				if err := addLinkRoute(link, defaultCIDRv6); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

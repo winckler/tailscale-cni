@@ -6,7 +6,7 @@ Experimental host-level split-netns CNI 1.0.0 plugin + daemon that puts unmodifi
 
 `tailscale-cni` is a single dual-mode Linux binary:
 
-- **Daemon mode** (`tailscale-cni -socket /run/tailscale-cni/cni.sock`): runs in the host network namespace, owning one ephemeral `tsnet.Server` per container. Outer WireGuard/control sockets stay in the host network namespace; each container gets only a `tun` (`eth0`) moved into its network namespace with Tailscale IPv4/IPv6 addresses and `100.64.0.0/10` + `fd7a:115c:a1e0::/48` routes. Containers have no host underlay route, no Tailscale credentials, and no default internet route.
+- **Daemon mode** (`tailscale-cni -socket /run/tailscale-cni/cni.sock`): runs in the host network namespace, owning one ephemeral `tsnet.Server` per container. Outer WireGuard/control sockets stay in the host network namespace; each container gets only a `tun` (`eth0`) moved into its network namespace with Tailscale IPv4/IPv6 addresses and `100.64.0.0/10` + `fd7a:115c:a1e0::/48` routes. Containers have no host underlay route, no Tailscale credentials, and no default internet route unless `-exit-node` / `TS_EXIT_NODE` is set.
 - **CNI shim mode** (invoked automatically when `CNI_COMMAND` is set by containerd / K3s / Podman): forwards `ADD`/`DEL`/`CHECK` to the host daemon over the `0600` Unix socket.
 
 ## Build & test
@@ -42,10 +42,12 @@ sudo tee /etc/cni/net.d/10-tailscale.conflist <<'EOF'
 EOF
 ```
 
-2. Run the daemon with a reusable, ephemeral, pre-authorized auth key (`TS_AUTHKEY`) or an OAuth client secret (`TS_CLIENT_SECRET` + `-tags=tag:pod`):
+2. Run the daemon with a reusable, ephemeral, pre-authorized auth key (`TS_AUTHKEY`) or an OAuth client secret (`TS_CLIENT_SECRET` + `-tags=tag:pod`). Pass `-exit-node` (or `TS_EXIT_NODE`, accepting an exit node IP, MagicDNS base name, or `auto:any`) if pods need internet egress through a Tailscale exit node:
 
 ```bash
 sudo TS_AUTHKEY="tskey-auth-..." /opt/cni/bin/tailscale-cni
+# Optional: route pod internet egress through a Tailscale exit node
+# sudo TS_AUTHKEY="tskey-auth-..." /opt/cni/bin/tailscale-cni -exit-node=auto:any
 ```
 
 3. Start K3s without Flannel, `kube-proxy`, or CoreDNS, pointing pod DNS directly at MagicDNS (`100.100.100.100`) and your tailnet's MagicDNS suffix:
@@ -160,5 +162,4 @@ This experiment explores the **pod = tailnet node** model where Tailscale *repla
 ### Current v0 gaps
 
 - Ephemeral in-memory `tsnet` state (`mem.Store`) only; no restart recovery or orphan GC.
-- Static daemon-level tags (`-tags` / `TS_TAGS`) rather than per-pod tags derived from Kubernetes Pod metadata/ServiceAccounts.
-- No optional exit-node default route (`0.0.0.0/0`) for pod public internet egress.
+- Static daemon-level tags (`-tags` / `TS_TAGS`) and exit node (`-exit-node` / `TS_EXIT_NODE`) rather than per-pod configuration derived from Kubernetes Pod metadata/ServiceAccounts.
