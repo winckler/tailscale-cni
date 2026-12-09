@@ -60,6 +60,87 @@ sudo k3s server \
   --cluster-domain=<your-tailnet>.ts.net
 ```
 
+## Using with `kind` and vanilla Kubernetes (`kubeadm`)
+
+> **TODO:** Both setups below are derived from the K3s configuration and have not been end-to-end tested yet.
+
+### `kind`
+
+1. Create a cluster with the default CNI and `kube-proxy` disabled, and kubelet pointed at MagicDNS:
+
+```yaml
+# kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+  kubeProxyMode: "none"
+nodes:
+  - role: control-plane
+  - role: worker
+kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    skipPhases:
+      - addon/coredns
+  - |
+    kind: KubeletConfiguration
+    clusterDNS:
+      - "100.100.100.100"
+    clusterDomain: "<your-tailnet>.ts.net"
+```
+
+```bash
+kind create cluster --config kind-config.yaml
+```
+
+2. On each `kind` node container (`kind` nodes already run privileged with `/dev/net/tun` and include `/opt/cni/bin/loopback`), install `tailscale-cni`, write `/etc/cni/net.d/10-tailscale.conflist`, and start the daemon:
+
+```bash
+for node in $(kind get nodes); do
+  docker cp tailscale-cni "$node:/opt/cni/bin/tailscale-cni"
+  docker exec "$node" sh -c 'cat >/etc/cni/net.d/10-tailscale.conflist <<EOF
+{
+  "cniVersion": "1.0.0",
+  "name": "tailscale",
+  "plugins": [
+    {
+      "type": "tailscale-cni",
+      "socketPath": "/run/tailscale-cni/cni.sock"
+    }
+  ]
+}
+EOF'
+  docker exec -d -e TS_AUTHKEY="$TS_AUTHKEY" "$node" /opt/cni/bin/tailscale-cni
+done
+```
+
+### Vanilla Kubernetes (`kubeadm`)
+
+1. On every node (control-plane and workers), install `tailscale-cni` (plus the standard `loopback` plugin from `containernetworking-plugins`) into `/opt/cni/bin`, write `/etc/cni/net.d/10-tailscale.conflist` as above, and start the `tailscale-cni` daemon.
+2. Initialize the control-plane node without `kube-proxy` or CoreDNS, and configure kubelet DNS:
+
+```yaml
+# kubeadm-config.yaml
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+skipPhases:
+  - addon/kube-proxy
+  - addon/coredns
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+clusterDNS:
+  - "100.100.100.100"
+clusterDomain: "<your-tailnet>.ts.net"
+```
+
+```bash
+sudo kubeadm init --config kubeadm-config.yaml
+```
+
+3. Join workers with `kubeadm join` (adding `--skip-phases=addon/kube-proxy` if needed, or letting the cluster-wide `kubelet-config` ConfigMap propagate `clusterDNS` and `clusterDomain`).
+
 ## Design, differences & limitations
 
 This experiment explores the **pod = tailnet node** model where Tailscale *replaces* `eth0` (rather than node-level pod-CIDR subnet routing like K3s's Tailscale backend, or adding a secondary `ts0` interface via sidecar/Multus).
