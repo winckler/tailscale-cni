@@ -64,7 +64,7 @@ sudo k3s server \
 
 ## Tailscale ACL / policy example
 
-If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged auth key or `TS_CLIENT_SECRET` + `-tags=tag:pod`), add these `tagOwners` and `grants` to your tailnet policy file (HuJSON). This allows your devices and cluster nodes to reach pods while blocking pods from initiating connections back to your personal devices or LAN:
+If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged auth key or `TS_CLIENT_SECRET` + `-tags=tag:pod`), here is a complete starter policy file (HuJSON). It keeps normal traffic between your own devices working while preventing pods from initiating connections back to your personal devices or LAN:
 
 ```jsonc
 {
@@ -73,10 +73,12 @@ If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged a
     "tag:pod":      ["autogroup:admin"],
   },
   "grants": [
-    // Reach pods directly from your devices on the tailnet
+    // Default rule for your own (untagged) devices: lets them talk to each
+    // other, cluster hosts, and pods. Replaces Tailscale's factory default
+    // ("src": ["*"], "dst": ["*"]) so tag:pod stays isolated from your devices.
     {
       "src": ["autogroup:member"],
-      "dst": ["tag:pod"],
+      "dst": ["*"],
       "ip":  ["*"],
     },
     // Pod-to-pod traffic and kubelet HTTP/TCP probes from cluster hosts
@@ -101,7 +103,7 @@ If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged a
 }
 ```
 
-If your tailnet still uses the default allow-all rule, you only need `tagOwners` (for tagged auth keys or OAuth secrets) to get started; remove the allow-all rule once you want pod isolation enforced.
+If you already have other tagged devices on your tailnet (e.g. servers or subnet routers), merge these `tagOwners` and `grants` into your existing policy rather than replacing it. If you just want to try `tailscale-cni` without isolating pods yet, keeping Tailscale's factory default (`"src": ["*"], "dst": ["*"], "ip": ["*"]`) plus `tagOwners` is enough.
 
 ## Using with `kind` and vanilla Kubernetes (`kubeadm`)
 
