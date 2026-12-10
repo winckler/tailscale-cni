@@ -93,6 +93,37 @@ func TestBuildCNIResultRoutes(t *testing.T) {
 	}
 }
 
+func TestReadSecret(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "authkey")
+	if err := os.WriteFile(keyPath, []byte("tskey-auth-from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := filepath.Join(dir, "empty")
+	if err := os.WriteFile(emptyPath, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := readSecret(keyPath, "tskey-ignored"); err != nil || got != "tskey-auth-from-file" {
+		t.Fatalf("flag file = (%q, %v), want tskey-auth-from-file", got, err)
+	}
+	if got, err := readSecret("", "file:"+keyPath); err != nil || got != "tskey-auth-from-file" {
+		t.Fatalf("env file: = (%q, %v), want tskey-auth-from-file", got, err)
+	}
+	if got, err := readSecret("", "tskey-literal\n"); err != nil || got != "tskey-literal" {
+		t.Fatalf("env literal = (%q, %v), want tskey-literal", got, err)
+	}
+	if got, err := readSecret("", ""); err != nil || got != "" {
+		t.Fatalf("empty = (%q, %v), want empty", got, err)
+	}
+	if _, err := readSecret(emptyPath, ""); err == nil {
+		t.Fatal("expected error for empty secret file")
+	}
+	if _, err := readSecret("", "file:"+filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("expected error for missing secret file")
+	}
+}
+
 // TestSplitNetNSWireGuardAndMagicDNS spins up an in-process Tailscale control
 // server + DERP, runs the CNI daemon over a Unix socket, attaches two isolated
 // Linux network namespaces via CNI ADD, and verifies:

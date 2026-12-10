@@ -186,11 +186,22 @@ func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("tailscale-cni", flag.ExitOnError)
 	sock := fs.String("socket", defaultSocketPath, "Unix socket path for CNI RPC")
 	controlURL := fs.String("control-url", "", "optional Tailscale control server URL")
+	authKeyFile := fs.String("auth-key-file", "", "path to file containing a Tailscale auth key (overrides TS_AUTHKEY)")
+	clientSecretFile := fs.String("client-secret-file", "", "path to file containing a Tailscale OAuth client secret (overrides TS_CLIENT_SECRET)")
 	tagsFlag := fs.String("tags", os.Getenv("TS_TAGS"), "comma-separated Tailscale tags for pod nodes (e.g. tag:pod)")
 	exitNode := fs.String("exit-node", os.Getenv("TS_EXIT_NODE"), "optional Tailscale exit node (IP, MagicDNS base name, or auto:any) for pod internet egress")
 	verbose := fs.Bool("verbose", false, "enable verbose tsnet logging")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	authKey, err := readSecret(*authKeyFile, os.Getenv("TS_AUTHKEY"))
+	if err != nil {
+		return fmt.Errorf("read auth key: %w", err)
+	}
+	clientSecret, err := readSecret(*clientSecretFile, os.Getenv("TS_CLIENT_SECRET"))
+	if err != nil {
+		return fmt.Errorf("read client secret: %w", err)
 	}
 
 	var tags []string
@@ -202,8 +213,8 @@ func runDaemon(args []string) error {
 
 	mgr, err := newManager(managerConfig{
 		ControlURL:   *controlURL,
-		AuthKey:      os.Getenv("TS_AUTHKEY"),
-		ClientSecret: os.Getenv("TS_CLIENT_SECRET"),
+		AuthKey:      authKey,
+		ClientSecret: clientSecret,
 		Tags:         tags,
 		ExitNode:     strings.TrimSpace(*exitNode),
 		Verbose:      *verbose,
@@ -243,4 +254,26 @@ func runDaemon(args []string) error {
 		return err
 	}
 	return nil
+}
+
+// readSecret resolves a secret from a file flag, a "file:/path" env value, or a
+// literal env value so callers can keep keys out of shell history and cmdlines.
+func readSecret(flagPath, envVal string) (string, error) {
+	path := flagPath
+	if path == "" {
+		if p, ok := strings.CutPrefix(envVal, "file:"); ok {
+			path = p
+		} else {
+			return strings.TrimSpace(envVal), nil
+		}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	v := strings.TrimSpace(string(b))
+	if v == "" {
+		return "", fmt.Errorf("secret file %q is empty", path)
+	}
+	return v, nil
 }

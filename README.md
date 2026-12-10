@@ -43,12 +43,15 @@ sudo tee /etc/cni/net.d/10-tailscale.conflist <<'EOF'
 EOF
 ```
 
-2. Run the daemon with a reusable, ephemeral, pre-authorized auth key (`TS_AUTHKEY`) or an OAuth client secret (`TS_CLIENT_SECRET` + `-tags=tag:pod`). Pass `-exit-node` (or `TS_EXIT_NODE`, accepting an exit node IP, MagicDNS base name, or `auto:any`) if pods need internet egress through a Tailscale exit node:
+2. Run the daemon with a reusable, ephemeral, pre-authorized auth key (`-auth-key-file` or `TS_AUTHKEY`, which also accepts `file:/path`) or an OAuth client secret (`-client-secret-file` / `TS_CLIENT_SECRET` + `-tags=tag:pod`). Pass `-exit-node` (or `TS_EXIT_NODE`, accepting an exit node IP, MagicDNS base name, or `auto:any`) if pods need internet egress through a Tailscale exit node:
 
 ```bash
-sudo TS_AUTHKEY="tskey-auth-..." /opt/cni/bin/tailscale-cni
+# Recommended: keep the key in a root-only 0600 file
+sudo /opt/cni/bin/tailscale-cni -auth-key-file=/etc/tailscale-cni/authkey
+# Or via environment variable (accepts a literal key or file:/path):
+# sudo TS_AUTHKEY="file:/etc/tailscale-cni/authkey" /opt/cni/bin/tailscale-cni
 # Optional: route pod internet egress through a Tailscale exit node
-# sudo TS_AUTHKEY="tskey-auth-..." /opt/cni/bin/tailscale-cni -exit-node=auto:any
+# sudo /opt/cni/bin/tailscale-cni -auth-key-file=/etc/tailscale-cni/authkey -exit-node=auto:any
 ```
 
 3. Start K3s without Flannel, `kube-proxy`, or CoreDNS, pointing pod DNS directly at MagicDNS (`100.100.100.100`) and your tailnet's MagicDNS suffix:
