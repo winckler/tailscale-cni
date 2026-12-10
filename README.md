@@ -100,6 +100,15 @@ If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged a
     //   "ip":  ["*"],
     // },
   ],
+  "ssh": [
+    // Default Tailscale SSH rule: allow members to SSH into their own devices
+    {
+      "action": "check",
+      "src":    ["autogroup:member"],
+      "dst":    ["autogroup:self"],
+      "users":  ["autogroup:nonroot", "root"],
+    },
+  ],
 }
 ```
 
