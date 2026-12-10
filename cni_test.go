@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -76,12 +77,12 @@ func TestBuildCNIResultRoutes(t *testing.T) {
 	req := cniRequest{IfName: "eth0", NetNS: "/run/netns/p1", CNIVersion: cniVersion}
 	ips := []netip.Addr{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")}
 
-	noExit := buildCNIResult(req, ips, "example.ts.net.", false)
+	noExit := buildCNIResult(req, "", ips, "example.ts.net.", false, false)
 	if len(noExit.Routes) != 2 {
 		t.Fatalf("without exit node: got routes %+v, want 2 Tailscale CIDRs", noExit.Routes)
 	}
 
-	withExit := buildCNIResult(req, ips, "example.ts.net.", true)
+	withExit := buildCNIResult(req, "", ips, "example.ts.net.", true, false)
 	var dsts []string
 	for _, r := range withExit.Routes {
 		dsts = append(dsts, r.Dst)
@@ -90,6 +91,21 @@ func TestBuildCNIResultRoutes(t *testing.T) {
 		if !slices.Contains(dsts, want) {
 			t.Errorf("with exit node: missing route %q in %v", want, dsts)
 		}
+	}
+
+	l2Res := buildCNIResult(req, "02:aa:bb:cc:dd:ee", ips, "example.ts.net.", true, true)
+	if l2Res.Interfaces[0].Mac != "02:aa:bb:cc:dd:ee" {
+		t.Fatalf("l2 mac = %q, want 02:aa:bb:cc:dd:ee", l2Res.Interfaces[0].Mac)
+	}
+	wantL2 := []cniRoute{
+		{Dst: l2GatewayIPv4 + "/32"},
+		{Dst: tailscaleCIDRv4, GW: l2GatewayIPv4},
+		{Dst: defaultCIDRv4, GW: l2GatewayIPv4},
+		{Dst: tailscaleCIDRv6, GW: l2GatewayIPv6},
+		{Dst: defaultCIDRv6, GW: l2GatewayIPv6},
+	}
+	if !slices.Equal(l2Res.Routes, wantL2) {
+		t.Fatalf("l2 routes = %+v, want %+v", l2Res.Routes, wantL2)
 	}
 }
 
@@ -171,12 +187,65 @@ func TestPodTags(t *testing.T) {
 	}
 }
 
+func TestL2ARPAndNDP(t *testing.T) {
+	podMAC := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+
+	// ARP request for 169.254.1.1 from 100.64.0.2
+	arpReq := make([]byte, ethHeaderLen+arpHeaderLen)
+	copy(arpReq[0:6], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+	copy(arpReq[6:12], podMAC[:])
+	binary.BigEndian.PutUint16(arpReq[12:14], ethTypeARP)
+	binary.BigEndian.PutUint16(arpReq[14:16], 1)
+	binary.BigEndian.PutUint16(arpReq[16:18], ethTypeIPv4)
+	arpReq[18], arpReq[19] = 6, 4
+	binary.BigEndian.PutUint16(arpReq[20:22], 1)
+	copy(arpReq[22:28], podMAC[:])
+	copy(arpReq[28:32], []byte{100, 64, 0, 2})
+	copy(arpReq[38:42], []byte{169, 254, 1, 1})
+
+	arpReply := buildARPReply(arpReq)
+	if arpReply == nil {
+		t.Fatal("buildARPReply returned nil")
+	}
+	if !bytes.Equal(arpReply[0:6], podMAC[:]) || !bytes.Equal(arpReply[6:12], routerMAC[:]) {
+		t.Fatalf("unexpected ARP reply MACs: dst=%x src=%x", arpReply[0:6], arpReply[6:12])
+	}
+	if binary.BigEndian.Uint16(arpReply[20:22]) != 2 || !bytes.Equal(arpReply[28:32], []byte{169, 254, 1, 1}) {
+		t.Fatalf("unexpected ARP reply payload: op=%d spa=%v", binary.BigEndian.Uint16(arpReply[20:22]), arpReply[28:32])
+	}
+
+	// NDP Neighbor Solicitation for fe80::1 from fe80::2
+	ns := make([]byte, ethHeaderLen+ipv6HdrLen+icmpv6NSLen)
+	copy(ns[6:12], podMAC[:])
+	binary.BigEndian.PutUint16(ns[12:14], ethTypeIPv6)
+	ns[14] = 0x60
+	ns[20] = 58
+	copy(ns[22:38], net.ParseIP("fe80::2").To16())
+	copy(ns[38:54], net.ParseIP("ff02::1:ff00:1").To16())
+	ns[54] = 135 // NS
+	copy(ns[62:78], net.ParseIP("fe80::1").To16())
+
+	na := buildNDPAdvertisement(ns)
+	if na == nil {
+		t.Fatal("buildNDPAdvertisement returned nil")
+	}
+	if na[54] != 136 || na[21] != 255 || !bytes.Equal(na[80:86], routerMAC[:]) {
+		t.Fatalf("unexpected NA: type=%d hopLimit=%d tlla=%x", na[54], na[21], na[80:86])
+	}
+
+	// DAD probe (src == ::) must be ignored.
+	clear(ns[22:38])
+	if got := buildNDPAdvertisement(ns); got != nil {
+		t.Fatalf("expected nil for DAD probe, got %d bytes", len(got))
+	}
+}
+
 // TestSplitNetNSWireGuardAndMagicDNS spins up an in-process Tailscale control
 // server + DERP, runs the CNI daemon over a Unix socket, attaches two isolated
-// Linux network namespaces via CNI ADD, and verifies:
+// Linux network namespaces via CNI ADD, and verifies both L3 TUN and L2 veth:
 //   - each netns gets only lo + eth0 with a 100.x IP (no host underlay route)
 //   - MagicDNS (100.100.100.100:53) resolves peer pods from inside the netns
-//   - HTTP traffic flows between the two isolated netnses over WireGuard
+//   - HTTP traffic flows between the two isolated netnses over WireGuard (IPv4+IPv6)
 //   - host underlay IP is unreachable from inside the pod netns
 //   - CNI CHECK and idempotent CNI DEL succeed
 func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
@@ -184,11 +253,25 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 		t.Skip("requires root (CAP_NET_ADMIN) to create Linux netns and TUN devices")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
 	tsnetns.SetEnabled(false)
 	t.Cleanup(func() { tsnetns.SetEnabled(true) })
+
+	for _, tc := range []struct {
+		name string
+		l2   bool
+	}{
+		{name: "tun", l2: false},
+		{name: "l2-veth", l2: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runSplitNetNSWireGuardAndMagicDNS(t, tc.l2)
+		})
+	}
+}
+
+func runSplitNetNSWireGuardAndMagicDNS(t *testing.T, l2 bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 
 	derpMap := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
 	control := &testcontrol.Server{
@@ -203,6 +286,7 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 
 	mgr, err := newManager(managerConfig{
 		ControlURL: control.HTTPTestServer.URL,
+		L2:         l2,
 	})
 	if err != nil {
 		t.Fatalf("newManager: %v", err)
@@ -229,8 +313,11 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 	if len(resA.IPs) == 0 || len(resB.IPs) == 0 {
 		t.Fatalf("missing IPs: A=%+v B=%+v", resA, resB)
 	}
+	if l2 && (len(resA.Interfaces) == 0 || resA.Interfaces[0].Mac == "") {
+		t.Fatalf("L2 mode expected non-empty MAC in CNI result: %+v", resA.Interfaces)
+	}
 
-	// Verify isolation in nsA: only lo and eth0 exist.
+	// Verify isolation in nsA: only lo and eth0 exist (and eth0 is a veth with MAC in L2 mode).
 	if err := withNetNSPath(nsA, func() error {
 		links, err := netlink.LinkList()
 		if err != nil {
@@ -239,6 +326,15 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 		if len(links) != 2 {
 			return fmt.Errorf("expected 2 links (lo, eth0) in pod netns, got %d", len(links))
 		}
+		if l2 {
+			eth0, err := netlink.LinkByName("eth0")
+			if err != nil {
+				return err
+			}
+			if eth0.Type() != "veth" || len(eth0.Attrs().HardwareAddr) != 6 {
+				return fmt.Errorf("expected veth with 6-byte MAC, got type=%s mac=%v", eth0.Type(), eth0.Attrs().HardwareAddr)
+			}
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -246,6 +342,7 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 
 	// Start an unmodified HTTP server inside nsA on :8080.
 	const wantBody = "hello from unmodified container netns"
+	wantLarge := strings.Repeat("0123456789abcdef", 4096) // 64 KiB to exercise segmentation/checksums
 	var podLn net.Listener
 	if err := withNetNSPath(nsA, func() error {
 		var lerr error
@@ -255,6 +352,10 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 		t.Fatalf("listen in nsA: %v", err)
 	}
 	podSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/large" {
+			fmt.Fprint(w, wantLarge)
+			return
+		}
 		fmt.Fprint(w, wantBody)
 	})}
 	go podSrv.Serve(podLn)
@@ -313,6 +414,17 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 	}
 	if gotBody != wantBody {
 		t.Fatalf("got body %q, want %q", gotBody, wantBody)
+	}
+
+	// Verify multi-segment (>MTU) TCP transfer over both TUN and L2 veth.
+	resp, err := httpClient.Get("http://server-pod.cni.ts.net:8080/large")
+	if err != nil {
+		t.Fatalf("GET /large failed: %v", err)
+	}
+	largeBody, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(largeBody) != wantLarge {
+		t.Fatalf("GET /large: err=%v len=%d want=%d", err, len(largeBody), len(wantLarge))
 	}
 
 	// Verify IPv6 WireGuard traffic too if server-pod received a Tailscale IPv6.
@@ -378,6 +490,17 @@ func TestSplitNetNSWireGuardAndMagicDNS(t *testing.T) {
 			IfName:      "eth0",
 		}, io.Discard); err == nil {
 			t.Fatalf("expected CNI CHECK %s to fail after DEL", cid.id)
+		}
+	}
+	if l2 {
+		links, err := netlink.LinkList()
+		if err != nil {
+			t.Fatalf("list host links: %v", err)
+		}
+		for _, l := range links {
+			if strings.HasPrefix(l.Attrs().Name, "tsvh") {
+				t.Fatalf("leaked host veth %q after CNI DEL", l.Attrs().Name)
+			}
 		}
 	}
 }
@@ -503,7 +626,7 @@ func TestExitNodeEgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exit-gw Up: %v", err)
 	}
-	if err := configurePodNet(nsExit, "eth0", exitSt.TailscaleIPs, false); err != nil {
+	if err := configurePodNet(nsExit, "eth0", exitSt.TailscaleIPs, false, false); err != nil {
 		t.Fatalf("configurePodNet(exit-gw): %v", err)
 	}
 	exitLC, err := exitSrv.LocalClient()
@@ -532,6 +655,9 @@ func TestExitNodeEgress(t *testing.T) {
 			addr, err := netlink.ParseAddr(cidr)
 			if err != nil {
 				return err
+			}
+			if addr.IP.To4() == nil {
+				addr.Flags = unix.IFA_F_NODAD
 			}
 			if err := netlink.AddrAdd(lo, addr); err != nil {
 				return err

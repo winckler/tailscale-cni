@@ -63,6 +63,7 @@ type cniResult struct {
 
 type cniInterface struct {
 	Name    string `json:"name"`
+	Mac     string `json:"mac,omitempty"`
 	Sandbox string `json:"sandbox,omitempty"`
 }
 
@@ -73,6 +74,7 @@ type cniIP struct {
 
 type cniRoute struct {
 	Dst string `json:"dst"`
+	GW  string `json:"gw,omitempty"`
 }
 
 type cniDNS struct {
@@ -191,6 +193,8 @@ func runDaemon(args []string) error {
 	tagsFlag := fs.String("tags", os.Getenv("TS_TAGS"), "comma-separated Tailscale tags for pod nodes (e.g. tag:pod)")
 	nsTagPrefix := fs.String("namespace-tag-prefix", os.Getenv("TS_NAMESPACE_TAG_PREFIX"), "optional Tailscale tag prefix appended with K8S_POD_NAMESPACE (e.g. tag:pod- -> tag:pod-default)")
 	exitNode := fs.String("exit-node", os.Getenv("TS_EXIT_NODE"), "optional Tailscale exit node (IP, MagicDNS base name, or auto:any) for pod internet egress")
+	l2Default := os.Getenv("TS_L2") == "1" || strings.EqualFold(os.Getenv("TS_L2"), "true")
+	l2 := fs.Bool("l2", l2Default, "expose a Layer-2 Ethernet veth (with MAC/ARP/NDP) instead of an L3 TUN in pod netns (required for Kata Containers and gVisor)")
 	verbose := fs.Bool("verbose", false, "enable verbose tsnet logging")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -219,6 +223,7 @@ func runDaemon(args []string) error {
 		Tags:               tags,
 		NamespaceTagPrefix: strings.TrimSpace(*nsTagPrefix),
 		ExitNode:           strings.TrimSpace(*exitNode),
+		L2:                 *l2,
 		Verbose:            *verbose,
 	})
 	if err != nil {

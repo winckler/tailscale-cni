@@ -48,6 +48,7 @@ type managerConfig struct {
 	Tags               []string
 	NamespaceTagPrefix string
 	ExitNode           string
+	L2                 bool
 	Verbose            bool
 }
 
@@ -160,9 +161,18 @@ func (m *Manager) Add(ctx context.Context, req cniRequest) (*cniResult, error) {
 	}
 	m.mu.Unlock()
 
-	dev, err := createPodTUN(req.NetNS, req.IfName, podMTU)
+	var (
+		dev    tun.Device
+		podMAC string
+		err    error
+	)
+	if m.cfg.L2 {
+		dev, podMAC, err = createPodVethL2(req.NetNS, req.IfName, podMTU)
+	} else {
+		dev, err = createPodTUN(req.NetNS, req.IfName, podMTU)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("create pod tun: %w", err)
+		return nil, fmt.Errorf("create pod device: %w", err)
 	}
 
 	podStateDir, err := os.MkdirTemp(m.stateDir, "pod-*")
@@ -217,7 +227,7 @@ func (m *Manager) Add(ctx context.Context, req cniRequest) (*cniResult, error) {
 		}
 	}
 
-	if err := configurePodNet(req.NetNS, req.IfName, status.TailscaleIPs, useExitNode); err != nil {
+	if err := configurePodNet(req.NetNS, req.IfName, status.TailscaleIPs, useExitNode, m.cfg.L2); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("configure pod net: %w", err)
 	}
@@ -234,7 +244,7 @@ func (m *Manager) Add(ctx context.Context, req cniRequest) (*cniResult, error) {
 	}
 	m.mu.Unlock()
 
-	return buildCNIResult(req, status.TailscaleIPs, status.MagicDNSSuffix, useExitNode), nil
+	return buildCNIResult(req, podMAC, status.TailscaleIPs, status.MagicDNSSuffix, useExitNode, m.cfg.L2), nil
 }
 
 func configureExitNode(ctx context.Context, srv *tsnet.Server, st *ipnstate.Status, exitNode string) error {
@@ -301,7 +311,7 @@ func (m *Manager) Check(_ context.Context, req cniRequest) error {
 	})
 }
 
-func buildCNIResult(req cniRequest, ips []netip.Addr, magicDNSSuffix string, defaultRoute bool) *cniResult {
+func buildCNIResult(req cniRequest, mac string, ips []netip.Addr, magicDNSSuffix string, defaultRoute, l2 bool) *cniResult {
 	ver := req.CNIVersion
 	if ver == "" {
 		ver = cniVersion
@@ -309,7 +319,7 @@ func buildCNIResult(req cniRequest, ips []netip.Addr, magicDNSSuffix string, def
 	ifIdx := 0
 	res := &cniResult{
 		CNIVersion: ver,
-		Interfaces: []cniInterface{{Name: req.IfName, Sandbox: req.NetNS}},
+		Interfaces: []cniInterface{{Name: req.IfName, Mac: mac, Sandbox: req.NetNS}},
 		DNS:        cniDNS{Nameservers: []string{magicDNSIP}},
 	}
 	if magicDNSSuffix != "" {
@@ -329,16 +339,23 @@ func buildCNIResult(req cniRequest, ips []netip.Addr, magicDNSSuffix string, def
 			Address:   netip.PrefixFrom(ip, bits).String(),
 		})
 	}
+	gw4, gw6 := "", ""
+	if l2 {
+		gw4, gw6 = l2GatewayIPv4, l2GatewayIPv6
+	}
 	if hasV4 {
-		res.Routes = append(res.Routes, cniRoute{Dst: tailscaleCIDRv4})
+		if l2 {
+			res.Routes = append(res.Routes, cniRoute{Dst: l2GatewayIPv4 + "/32"})
+		}
+		res.Routes = append(res.Routes, cniRoute{Dst: tailscaleCIDRv4, GW: gw4})
 		if defaultRoute {
-			res.Routes = append(res.Routes, cniRoute{Dst: defaultCIDRv4})
+			res.Routes = append(res.Routes, cniRoute{Dst: defaultCIDRv4, GW: gw4})
 		}
 	}
 	if hasV6 {
-		res.Routes = append(res.Routes, cniRoute{Dst: tailscaleCIDRv6})
+		res.Routes = append(res.Routes, cniRoute{Dst: tailscaleCIDRv6, GW: gw6})
 		if defaultRoute {
-			res.Routes = append(res.Routes, cniRoute{Dst: defaultCIDRv6})
+			res.Routes = append(res.Routes, cniRoute{Dst: defaultCIDRv6, GW: gw6})
 		}
 	}
 	return res
@@ -416,7 +433,7 @@ func createPodTUN(netnsPath, ifName string, mtu int) (tun.Device, error) {
 	return dev, nil
 }
 
-func configurePodNet(netnsPath, ifName string, ips []netip.Addr, defaultRoute bool) error {
+func configurePodNet(netnsPath, ifName string, ips []netip.Addr, defaultRoute, l2 bool) error {
 	return withNetNSPath(netnsPath, func() error {
 		link, err := netlink.LinkByName(ifName)
 		if err != nil {
@@ -435,27 +452,60 @@ func configurePodNet(netnsPath, ifName string, ips []netip.Addr, defaultRoute bo
 			if err != nil {
 				return err
 			}
+			if ip.Is6() && l2 {
+				addr.Flags = unix.IFA_F_NODAD
+			}
 			if err := netlink.AddrReplace(link, addr); err != nil {
 				return fmt.Errorf("add %s to %s: %w", addr, ifName, err)
 			}
 		}
 		if hasV4 {
-			if err := addLinkRoute(link, tailscaleCIDRv4); err != nil {
-				return err
-			}
-			if defaultRoute {
-				if err := addLinkRoute(link, defaultCIDRv4); err != nil {
+			if l2 {
+				_, gwDst, _ := net.ParseCIDR(l2GatewayIPv4 + "/32")
+				if err := netlink.RouteReplace(&netlink.Route{
+					LinkIndex: link.Attrs().Index,
+					Scope:     netlink.SCOPE_LINK,
+					Dst:       gwDst,
+				}); err != nil {
 					return err
+				}
+				if err := addGatewayRoute(link, tailscaleCIDRv4, l2GatewayIPv4); err != nil {
+					return err
+				}
+				if defaultRoute {
+					if err := addGatewayRoute(link, defaultCIDRv4, l2GatewayIPv4); err != nil {
+						return err
+					}
+				}
+			} else {
+				if err := addLinkRoute(link, tailscaleCIDRv4); err != nil {
+					return err
+				}
+				if defaultRoute {
+					if err := addLinkRoute(link, defaultCIDRv4); err != nil {
+						return err
+					}
 				}
 			}
 		}
 		if hasV6 {
-			if err := addLinkRoute(link, tailscaleCIDRv6); err != nil {
-				return err
-			}
-			if defaultRoute {
-				if err := addLinkRoute(link, defaultCIDRv6); err != nil {
+			if l2 {
+				if err := addGatewayRoute(link, tailscaleCIDRv6, l2GatewayIPv6); err != nil {
 					return err
+				}
+				if defaultRoute {
+					if err := addGatewayRoute(link, defaultCIDRv6, l2GatewayIPv6); err != nil {
+						return err
+					}
+				}
+			} else {
+				if err := addLinkRoute(link, tailscaleCIDRv6); err != nil {
+					return err
+				}
+				if defaultRoute {
+					if err := addLinkRoute(link, defaultCIDRv6); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -471,6 +521,18 @@ func addLinkRoute(link netlink.Link, cidr string) error {
 	return netlink.RouteReplace(&netlink.Route{
 		LinkIndex: link.Attrs().Index,
 		Dst:       dst,
+	})
+}
+
+func addGatewayRoute(link netlink.Link, cidr, gw string) error {
+	_, dst, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return err
+	}
+	return netlink.RouteReplace(&netlink.Route{
+		LinkIndex: link.Attrs().Index,
+		Dst:       dst,
+		Gw:        net.ParseIP(gw),
 	})
 }
 

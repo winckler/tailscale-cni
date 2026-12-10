@@ -6,7 +6,7 @@ Experimental host-level split-netns CNI 1.0.0 plugin + daemon that puts unmodifi
 
 `tailscale-cni` is a single dual-mode Linux binary:
 
-- **Daemon mode** (`tailscale-cni -socket /run/tailscale-cni/cni.sock`): runs in the host network namespace, owning one ephemeral `tsnet.Server` per container. Outer WireGuard/control sockets stay in the host network namespace; each container gets only a `tun` (`eth0`) moved into its network namespace with Tailscale IPv4/IPv6 addresses and `100.64.0.0/10` + `fd7a:115c:a1e0::/48` routes. Containers have no host underlay route, no Tailscale credentials, and no default internet route unless `-exit-node` / `TS_EXIT_NODE` is set.
+- **Daemon mode** (`tailscale-cni -socket /run/tailscale-cni/cni.sock`): runs in the host network namespace, owning one ephemeral `tsnet.Server` per container. Outer WireGuard/control sockets stay in the host network namespace; each container gets only a `tun` (`eth0`) moved into its network namespace (or an IP-less-host-side L2 `veth` with virtual ARP/NDP when `-l2` / `TS_L2=true` is enabled for Kata Containers / gVisor) with Tailscale IPv4/IPv6 addresses and `100.64.0.0/10` + `fd7a:115c:a1e0::/48` routes. Containers have no host underlay route, no Tailscale credentials, and no default internet route unless `-exit-node` / `TS_EXIT_NODE` is set.
 - **CNI shim mode** (invoked automatically when `CNI_COMMAND` is set by containerd / K3s / Podman): forwards `ADD`/`DEL`/`CHECK` to the host daemon over the `0600` Unix socket.
 
 ## Build & test
@@ -52,6 +52,8 @@ sudo /opt/cni/bin/tailscale-cni -auth-key-file=/etc/tailscale-cni/authkey
 # sudo TS_AUTHKEY="file:/etc/tailscale-cni/authkey" /opt/cni/bin/tailscale-cni
 # Optional: per-namespace tags (requires OAuth client secret) + exit node
 # sudo /opt/cni/bin/tailscale-cni -client-secret-file=/etc/tailscale-cni/oauth-secret -tags=tag:pod -namespace-tag-prefix=tag:pod- -exit-node=auto:any
+# Optional: Layer-2 veth mode for VM/sandbox runtimes (Kata Containers, gVisor)
+# sudo /opt/cni/bin/tailscale-cni -auth-key-file=/etc/tailscale-cni/authkey -l2
 ```
 
 3. Start K3s without Flannel, `kube-proxy`, or CoreDNS, pointing pod DNS directly at MagicDNS (`100.100.100.100`) and your tailnet's MagicDNS suffix:
@@ -119,6 +121,16 @@ If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged a
 If you already have other tagged devices on your tailnet (e.g. servers or subnet routers), merge these `tagOwners` and `grants` into your existing policy rather than replacing it. If you just want to try `tailscale-cni` without isolating pods yet, keeping Tailscale's factory default (`"src": ["*"], "dst": ["*"], "ip": ["*"]`) plus `tagOwners` is enough.
 
 To give only *some* pods internet egress (or access to a specific database/service), run `tailscale-cni` with an OAuth client secret and `-namespace-tag-prefix=tag:pod-`, add the namespace tags to `tagOwners` (and the OAuth client's tag scope), and scope the `autogroup:internet` grant to `tag:pod-egress` instead of `tag:pod`.
+
+## Layer-2 mode (`-l2`) for Kata Containers / gVisor
+
+By default, `tailscale-cni` places a raw L3 `tun` device (`eth0`) in each pod's network namespace. VM and sandbox runtimes such as **Kata Containers** (which bridges pod `eth0` into a microVM via `tcfilter`) and **gVisor** (`runsc`) require a Layer-2 Ethernet interface with a MAC address.
+
+Pass `-l2` (or `TS_L2=true`) to the daemon to switch to L2 `veth` mode:
+
+- The pod netns gets an Ethernet `veth` (`eth0`) with a MAC address and routes via virtual link-local gateways (`169.254.1.1` / `fe80::1`).
+- The host end (`tsvh<hex>`) has no IPv4 address and `disable_ipv6=1`, so pod traffic never enters host routing; an `AF_PACKET` socket translates Ethernet frames (and answers ARP / IPv6 NDP locally) directly into `tsnet`'s `tun.Device`.
+- Regular `runc` pods and Kata microVM pods can coexist on the same `-l2` daemon.
 
 ## Using with `kind` and vanilla Kubernetes (`kubeadm`)
 
@@ -220,4 +232,4 @@ This experiment explores the **pod = tailnet node** model where Tailscale *repla
 ### Current v0 gaps
 
 - Ephemeral in-memory `tsnet` state (`mem.Store`) only; no restart recovery or orphan GC.
-- Static daemon-level tags (`-tags` / `TS_TAGS`) and exit node (`-exit-node` / `TS_EXIT_NODE`) rather than per-pod configuration derived from Kubernetes Pod metadata/ServiceAccounts.
+- Static daemon-level exit node (`-exit-node` / `TS_EXIT_NODE`) and static/namespace tags (`-tags`, `-namespace-tag-prefix`) rather than per-pod configuration derived from Kubernetes Pod annotations/ServiceAccounts.
