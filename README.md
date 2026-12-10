@@ -62,6 +62,47 @@ sudo k3s server \
   --cluster-domain=<your-tailnet>.ts.net
 ```
 
+## Tailscale ACL / policy example
+
+If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged auth key or `TS_CLIENT_SECRET` + `-tags=tag:pod`), add these `tagOwners` and `grants` to your tailnet policy file (HuJSON). This allows your devices and cluster nodes to reach pods while blocking pods from initiating connections back to your personal devices or LAN:
+
+```jsonc
+{
+  "tagOwners": {
+    "tag:k8s-node": ["autogroup:admin"],
+    "tag:pod":      ["autogroup:admin"],
+  },
+  "grants": [
+    // Reach pods directly from your devices on the tailnet
+    {
+      "src": ["autogroup:member"],
+      "dst": ["tag:pod"],
+      "ip":  ["*"],
+    },
+    // Pod-to-pod traffic and kubelet HTTP/TCP probes from cluster hosts
+    {
+      "src": ["tag:k8s-node", "tag:pod"],
+      "dst": ["tag:pod"],
+      "ip":  ["*"],
+    },
+    // Multi-node cluster traffic between hosts (e.g. K3s server <-> agents)
+    {
+      "src": ["tag:k8s-node"],
+      "dst": ["tag:k8s-node"],
+      "ip":  ["*"],
+    },
+    // Optional: allow pod internet egress when using -exit-node / TS_EXIT_NODE
+    // {
+    //   "src": ["tag:pod"],
+    //   "dst": ["autogroup:internet"],
+    //   "ip":  ["*"],
+    // },
+  ],
+}
+```
+
+If your tailnet still uses the default allow-all rule, you only need `tagOwners` (for tagged auth keys or OAuth secrets) to get started; remove the allow-all rule once you want pod isolation enforced.
+
 ## Using with `kind` and vanilla Kubernetes (`kubeadm`)
 
 > **TODO:** Both setups below are derived from the K3s configuration and have not been end-to-end tested yet.
