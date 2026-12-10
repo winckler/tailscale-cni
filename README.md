@@ -43,15 +43,15 @@ sudo tee /etc/cni/net.d/10-tailscale.conflist <<'EOF'
 EOF
 ```
 
-2. Run the daemon with a reusable, ephemeral, pre-authorized auth key (`-auth-key-file` or `TS_AUTHKEY`, which also accepts `file:/path`) or an OAuth client secret (`-client-secret-file` / `TS_CLIENT_SECRET` + `-tags=tag:pod`). Pass `-exit-node` (or `TS_EXIT_NODE`, accepting an exit node IP, MagicDNS base name, or `auto:any`) if pods need internet egress through a Tailscale exit node:
+2. Run the daemon with a reusable, ephemeral, pre-authorized auth key (`-auth-key-file` or `TS_AUTHKEY`, which also accepts `file:/path`) or an OAuth client secret (`-client-secret-file` / `TS_CLIENT_SECRET` + `-tags=tag:pod`). Pass `-namespace-tag-prefix=tag:pod-` (or `TS_NAMESPACE_TAG_PREFIX`) with an OAuth client secret to tag each pod by its Kubernetes namespace (e.g. pods in namespace `egress` receive `tag:pod-egress`). Pass `-exit-node` (or `TS_EXIT_NODE`, accepting an exit node IP, MagicDNS base name, or `auto:any`) if pods need internet egress through a Tailscale exit node:
 
 ```bash
 # Recommended: keep the key in a root-only 0600 file
 sudo /opt/cni/bin/tailscale-cni -auth-key-file=/etc/tailscale-cni/authkey
 # Or via environment variable (accepts a literal key or file:/path):
 # sudo TS_AUTHKEY="file:/etc/tailscale-cni/authkey" /opt/cni/bin/tailscale-cni
-# Optional: route pod internet egress through a Tailscale exit node
-# sudo /opt/cni/bin/tailscale-cni -auth-key-file=/etc/tailscale-cni/authkey -exit-node=auto:any
+# Optional: per-namespace tags (requires OAuth client secret) + exit node
+# sudo /opt/cni/bin/tailscale-cni -client-secret-file=/etc/tailscale-cni/oauth-secret -tags=tag:pod -namespace-tag-prefix=tag:pod- -exit-node=auto:any
 ```
 
 3. Start K3s without Flannel, `kube-proxy`, or CoreDNS, pointing pod DNS directly at MagicDNS (`100.100.100.100`) and your tailnet's MagicDNS suffix:
@@ -117,6 +117,8 @@ If you tag cluster hosts as `tag:k8s-node` and pods as `tag:pod` (via a tagged a
 ```
 
 If you already have other tagged devices on your tailnet (e.g. servers or subnet routers), merge these `tagOwners` and `grants` into your existing policy rather than replacing it. If you just want to try `tailscale-cni` without isolating pods yet, keeping Tailscale's factory default (`"src": ["*"], "dst": ["*"], "ip": ["*"]`) plus `tagOwners` is enough.
+
+To give only *some* pods internet egress (or access to a specific database/service), run `tailscale-cni` with an OAuth client secret and `-namespace-tag-prefix=tag:pod-`, add the namespace tags to `tagOwners` (and the OAuth client's tag scope), and scope the `autogroup:internet` grant to `tag:pod-egress` instead of `tag:pod`.
 
 ## Using with `kind` and vanilla Kubernetes (`kubeadm`)
 

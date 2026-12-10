@@ -124,6 +124,53 @@ func TestReadSecret(t *testing.T) {
 	}
 }
 
+func TestPodTags(t *testing.T) {
+	tests := []struct {
+		name     string
+		base     []string
+		nsPrefix string
+		args     string
+		want     []string
+	}{
+		{
+			name: "base only",
+			base: []string{"tag:pod"},
+			args: "K8S_POD_NAMESPACE=egress;K8S_POD_NAME=web",
+			want: []string{"tag:pod"},
+		},
+		{
+			name:     "base plus namespace",
+			base:     []string{"tag:pod"},
+			nsPrefix: "tag:pod-",
+			args:     "K8S_POD_NAMESPACE=egress;K8S_POD_NAME=web",
+			want:     []string{"tag:pod", "tag:pod-egress"},
+		},
+		{
+			name:     "namespace only deduplicated",
+			base:     []string{"tag:pod-default"},
+			nsPrefix: "tag:pod-",
+			args:     "K8S_POD_NAMESPACE=Default",
+			want:     []string{"tag:pod-default"},
+		},
+		{
+			name:     "no k8s namespace",
+			base:     []string{"tag:pod"},
+			nsPrefix: "tag:pod-",
+			args:     "",
+			want:     []string{"tag:pod"},
+		},
+	}
+	for _, tt := range tests {
+		got := podTags(tt.base, tt.nsPrefix, tt.args)
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("%s: podTags = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+	if _, err := newManager(managerConfig{NamespaceTagPrefix: "pod-"}); err == nil {
+		t.Fatal("expected error for namespace-tag-prefix without tag: prefix")
+	}
+}
+
 // TestSplitNetNSWireGuardAndMagicDNS spins up an in-process Tailscale control
 // server + DERP, runs the CNI daemon over a Unix socket, attaches two isolated
 // Linux network namespaces via CNI ADD, and verifies:

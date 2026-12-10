@@ -189,6 +189,7 @@ func runDaemon(args []string) error {
 	authKeyFile := fs.String("auth-key-file", "", "path to file containing a Tailscale auth key (overrides TS_AUTHKEY)")
 	clientSecretFile := fs.String("client-secret-file", "", "path to file containing a Tailscale OAuth client secret (overrides TS_CLIENT_SECRET)")
 	tagsFlag := fs.String("tags", os.Getenv("TS_TAGS"), "comma-separated Tailscale tags for pod nodes (e.g. tag:pod)")
+	nsTagPrefix := fs.String("namespace-tag-prefix", os.Getenv("TS_NAMESPACE_TAG_PREFIX"), "optional Tailscale tag prefix appended with K8S_POD_NAMESPACE (e.g. tag:pod- -> tag:pod-default)")
 	exitNode := fs.String("exit-node", os.Getenv("TS_EXIT_NODE"), "optional Tailscale exit node (IP, MagicDNS base name, or auto:any) for pod internet egress")
 	verbose := fs.Bool("verbose", false, "enable verbose tsnet logging")
 	if err := fs.Parse(args); err != nil {
@@ -212,12 +213,13 @@ func runDaemon(args []string) error {
 	}
 
 	mgr, err := newManager(managerConfig{
-		ControlURL:   *controlURL,
-		AuthKey:      authKey,
-		ClientSecret: clientSecret,
-		Tags:         tags,
-		ExitNode:     strings.TrimSpace(*exitNode),
-		Verbose:      *verbose,
+		ControlURL:         *controlURL,
+		AuthKey:            authKey,
+		ClientSecret:       clientSecret,
+		Tags:               tags,
+		NamespaceTagPrefix: strings.TrimSpace(*nsTagPrefix),
+		ExitNode:           strings.TrimSpace(*exitNode),
+		Verbose:            *verbose,
 	})
 	if err != nil {
 		return err

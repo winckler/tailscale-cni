@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,12 +42,13 @@ const (
 )
 
 type managerConfig struct {
-	ControlURL   string
-	AuthKey      string
-	ClientSecret string
-	Tags         []string
-	ExitNode     string
-	Verbose      bool
+	ControlURL         string
+	AuthKey            string
+	ClientSecret       string
+	Tags               []string
+	NamespaceTagPrefix string
+	ExitNode           string
+	Verbose            bool
 }
 
 type podNode struct {
@@ -63,6 +65,9 @@ type Manager struct {
 }
 
 func newManager(cfg managerConfig) (*Manager, error) {
+	if cfg.NamespaceTagPrefix != "" && !strings.HasPrefix(cfg.NamespaceTagPrefix, "tag:") {
+		return nil, fmt.Errorf("namespace-tag-prefix %q must start with \"tag:\"", cfg.NamespaceTagPrefix)
+	}
 	dir, err := os.MkdirTemp("", "tailscale-cni-*")
 	if err != nil {
 		return nil, err
@@ -178,7 +183,7 @@ func (m *Manager) Add(ctx context.Context, req cniRequest) (*cniResult, error) {
 		ControlURL:    m.cfg.ControlURL,
 		AuthKey:       m.cfg.AuthKey,
 		ClientSecret:  m.cfg.ClientSecret,
-		AdvertiseTags: m.cfg.Tags,
+		AdvertiseTags: podTags(m.cfg.Tags, m.cfg.NamespaceTagPrefix, req.Args),
 		Tun:           dev,
 	}
 	if m.cfg.Verbose {
@@ -521,6 +526,24 @@ func podHostname(cniArgs, containerID string) string {
 	return sanitizeDNSLabel(raw)
 }
 
+func podTags(baseTags []string, nsPrefix, cniArgs string) []string {
+	var out []string
+	for _, t := range baseTags {
+		if t = strings.TrimSpace(t); t != "" && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	if nsPrefix != "" {
+		if ns := sanitizeSlug(parseCNIArgs(cniArgs)["K8S_POD_NAMESPACE"]); ns != "" {
+			tag := nsPrefix + ns
+			if !slices.Contains(out, tag) {
+				out = append(out, tag)
+			}
+		}
+	}
+	return out
+}
+
 func parseCNIArgs(s string) map[string]string {
 	out := make(map[string]string)
 	for pair := range strings.SplitSeq(s, ";") {
@@ -533,6 +556,14 @@ func parseCNIArgs(s string) map[string]string {
 }
 
 func sanitizeDNSLabel(s string) string {
+	out := sanitizeSlug(s)
+	if out == "" {
+		return "cni-pod"
+	}
+	return out
+}
+
+func sanitizeSlug(s string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(s) {
 		switch {
@@ -545,9 +576,6 @@ func sanitizeDNSLabel(s string) string {
 	out := strings.Trim(b.String(), "-")
 	if len(out) > 63 {
 		out = strings.TrimRight(out[:63], "-")
-	}
-	if out == "" {
-		return "cni-pod"
 	}
 	return out
 }
