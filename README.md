@@ -25,6 +25,7 @@ sudo ./tailscale-cni.test -test.v
 1. Install the binary and CNI conflist (K3s with `--flannel-backend=none` also expects the standard `loopback` CNI binary in `/opt/cni/bin`):
 
 ```bash
+sudo mkdir -p /opt/cni/bin /etc/cni/net.d
 sudo install -m 0755 tailscale-cni /opt/cni/bin/tailscale-cni
 sudo ln -sf /var/lib/rancher/k3s/data/cni/loopback /opt/cni/bin/loopback
 
